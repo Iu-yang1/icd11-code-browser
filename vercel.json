@@ -7,5 +7,15 @@
     "api/**/*.js": {
       "includeFiles": "server/data/icd11.db"
     }
-  }
+  },
+  "rewrites": [
+    {
+      "source": "/api/sections/:id/items",
+      "destination": "/api/section"
+    },
+    {
+      "source": "/api/items/:id",
+      "destination": "/api/item"
+    }
+  ]
 }

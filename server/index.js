@@ -12,8 +12,7 @@ const distDirectory = join(rootDirectory, 'dist')
 const port = Number.parseInt(process.env.PORT || '3000', 10)
 
 if (!existsSync(databasePath)) {
-  console.error('未找到 ICD 数据库，请先运行 npm run data:build')
-  process.exit(1)
+  throw new Error('未找到 ICD 数据库，请先运行 npm run data:build')
 }
 
 const database = new DatabaseSync(databasePath, {
@@ -189,16 +188,20 @@ app.use((error, _request, response, _next) => {
   response.status(500).json({ message: '服务器处理请求时发生错误' })
 })
 
-const server = app.listen(port, '0.0.0.0', () => {
-  console.log(`ICD-11 查询服务已启动：http://localhost:${port}`)
-})
-
-function shutdown() {
-  server.close(() => {
-    database.close()
-    process.exit(0)
+if (!process.env.VERCEL) {
+  const server = app.listen(port, '0.0.0.0', () => {
+    console.log(`ICD-11 查询服务已启动：http://localhost:${port}`)
   })
+
+  function shutdown() {
+    server.close(() => {
+      database.close()
+      process.exit(0)
+    })
+  }
+
+  process.on('SIGINT', shutdown)
+  process.on('SIGTERM', shutdown)
 }
 
-process.on('SIGINT', shutdown)
-process.on('SIGTERM', shutdown)
+export default app

@@ -12,7 +12,7 @@
     "dev:api": "node --watch server/index.js",
     "data:build": "python scripts/build_database.py",
     "build": "vite build",
-    "vercel-build": "python -m pip install -r requirements.txt && npm run data:build && npm run build",
+    "vercel-build": "sh scripts/vercel-build.sh",
     "preview": "vite preview",
     "start": "node server/index.js"
   },

@@ -1,4 +1,4 @@
-"""将 ICD-11 Excel 数据转换为供查询服务使用的 SQLite 数据库。"""
+"""将 WHO ICD-11 MMS Simple Tabulation 转换为查询服务使用的 SQLite 数据库。"""
 
 from __future__ import annotations
 
@@ -13,8 +13,20 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE_PATH = ROOT / "data" / "P020240819570075329790.xlsx"
+SOURCE_PATH = ROOT / "data" / "SimpleTabulation-ICD-11-MMS-zh.xlsx"
 OUTPUT_PATH = ROOT / "server" / "data" / "icd11.db"
+
+REQUIRED_COLUMNS = {
+    "Code",
+    "BlockId",
+    "TitleEN",
+    "Title",
+    "ClassKind",
+    "DepthInKind",
+    "ChapterNo",
+    "isLeaf",
+}
+STRUCTURAL_KINDS = {"chapter", "block", "category"}
 
 
 def load_openpyxl():
@@ -31,7 +43,8 @@ def load_openpyxl():
 
             return openpyxl
         raise RuntimeError(
-            "缺少 openpyxl。请运行：python -m pip install --target H:/tools/python-packages openpyxl"
+            "缺少 openpyxl。请运行："
+            "python -m pip install --target H:/tools/python-packages openpyxl"
         )
 
 
@@ -39,8 +52,19 @@ def normalize_cell(value: object) -> str:
     return "" if value is None else str(value).strip()
 
 
-def is_chapter(code: str) -> bool:
-    return code.startswith("第") and code.endswith("章")
+def parse_boolean(value: str) -> bool:
+    return value.casefold() in {"true", "1", "yes"}
+
+
+def strip_outline_prefix(title: str) -> str:
+    """删除 Simple Tabulation 标题中用于表示层级的前导短横线。"""
+    return re.sub(r"^(?:-\s*)+", "", title).strip()
+
+
+def chapter_code(chapter_number: str) -> str:
+    if chapter_number.isdigit():
+        chapter_number = str(int(chapter_number))
+    return f"第{chapter_number}章"
 
 
 def source_digest(path: Path) -> str:
@@ -55,51 +79,97 @@ def read_items():
     openpyxl = load_openpyxl()
     workbook = openpyxl.load_workbook(SOURCE_PATH, read_only=True, data_only=True)
     worksheet = workbook.active
+    row_iterator = worksheet.iter_rows(values_only=True)
+    headers = [normalize_cell(value) for value in next(row_iterator)]
+    column_indexes = {header: index for index, header in enumerate(headers) if header}
 
+    missing_columns = sorted(REQUIRED_COLUMNS - column_indexes.keys())
+    if missing_columns:
+        raise ValueError(f"源表缺少必要字段：{', '.join(missing_columns)}")
+
+    version_header = next(
+        (header.removeprefix("Version:").strip() for header in headers if header.startswith("Version:")),
+        "",
+    )
     items: list[dict] = []
     current_chapter_id: int | None = None
     group_stack: dict[int, int] = {}
+    seen_codes: set[str] = set()
+    ignored_row_count = 0
+    fallback_title_count = 0
 
-    for row in worksheet.iter_rows(min_row=2, values_only=True):
-        code, name, valid_text = (normalize_cell(value) for value in row[:3])
-        if not name:
+    def cell(row: tuple, column: str) -> str:
+        index = column_indexes[column]
+        return normalize_cell(row[index] if index < len(row) else None)
+
+    for excel_row, row in enumerate(row_iterator, start=2):
+        class_kind = cell(row, "ClassKind").casefold()
+        if class_kind not in STRUCTURAL_KINDS:
+            if any(normalize_cell(value) for value in row):
+                ignored_row_count += 1
             continue
 
-        item_id = len(items) + 1
-        valid = 1 if valid_text == "是" else 0
+        chinese_title = cell(row, "Title")
+        english_title = cell(row, "TitleEN")
+        raw_title = chinese_title or english_title
+        if not raw_title:
+            raise ValueError(f"第 {excel_row} 行缺少中英文标题")
+        if not chinese_title:
+            fallback_title_count += 1
+        name = strip_outline_prefix(raw_title)
 
-        if is_chapter(code):
+        item_id = len(items) + 1
+        if class_kind == "chapter":
+            chapter_number = cell(row, "ChapterNo")
+            if not chapter_number:
+                raise ValueError(f"第 {excel_row} 行章节点缺少 ChapterNo")
+            code = chapter_code(chapter_number)
             kind = "chapter"
             level = 0
             parent_id = None
             current_chapter_id = item_id
             group_stack.clear()
+            is_leaf = False
+        elif class_kind == "block":
+            if current_chapter_id is None:
+                raise ValueError(f"第 {excel_row} 行分组节点之前没有章节点")
+            level_text = cell(row, "DepthInKind")
+            if not level_text.isdigit():
+                raise ValueError(f"第 {excel_row} 行分组层级无效：{level_text}")
+            level = int(level_text)
+            lower_levels = [value for key, value in group_stack.items() if key < level]
+            parent_id = lower_levels[-1] if lower_levels else current_chapter_id
+            group_stack = {key: value for key, value in group_stack.items() if key < level}
+            group_stack[level] = item_id
+            block_id = cell(row, "BlockId")
+            code = block_id.removeprefix("Block") if block_id else ""
+            kind = "group"
+            is_leaf = False
         else:
-            group_match = re.fullmatch(r"L(\d+)-(.+)", code)
-            if group_match:
-                kind = "group"
-                level = int(group_match.group(1))
-                lower_levels = [value for key, value in group_stack.items() if key < level]
-                parent_id = lower_levels[-1] if lower_levels else current_chapter_id
-                group_stack = {key: value for key, value in group_stack.items() if key < level}
-                group_stack[level] = item_id
-            else:
-                kind = "code" if code else "label"
-                parent_id = group_stack[max(group_stack)] if group_stack else current_chapter_id
-                parent_level = items[parent_id - 1]["level"] if parent_id else 0
-                if kind == "label":
-                    level = parent_level + 1
-                elif "." in code or "&" in code:
-                    level = parent_level + 2
-                else:
-                    level = parent_level + 1
+            if current_chapter_id is None:
+                raise ValueError(f"第 {excel_row} 行编码节点之前没有章节点")
+            code = cell(row, "Code")
+            if not code:
+                raise ValueError(f"第 {excel_row} 行 category 缺少编码")
+            if code in seen_codes:
+                raise ValueError(f"第 {excel_row} 行出现重复编码：{code}")
+            seen_codes.add(code)
+
+            depth_text = cell(row, "DepthInKind")
+            if not depth_text.isdigit():
+                raise ValueError(f"第 {excel_row} 行编码层级无效：{depth_text}")
+            group_level = max(group_stack, default=0)
+            level = group_level + int(depth_text)
+            parent_id = group_stack[group_level] if group_level else current_chapter_id
+            kind = "code"
+            is_leaf = parse_boolean(cell(row, "isLeaf"))
 
         items.append(
             {
                 "id": item_id,
                 "code": code,
                 "name": name,
-                "valid": valid,
+                "valid": int(is_leaf),
                 "kind": kind,
                 "level": level,
                 "parent_id": parent_id,
@@ -108,7 +178,7 @@ def read_items():
             }
         )
 
-    # 章、节节点的内容是连续的；记录右侧区间的结束位置以便数据库分页。
+    # 章、分组节点在源表中是连续区间，预先记录区间末尾以便 API 直接分页。
     open_nodes: list[dict] = []
     for item in items:
         if item["kind"] not in {"chapter", "group"}:
@@ -120,10 +190,17 @@ def read_items():
     while open_nodes:
         open_nodes.pop()["end_id"] = final_end
 
-    return worksheet.title, items
+    source_info = {
+        "worksheetTitle": worksheet.title,
+        "sourceVersion": version_header,
+        "sourceRowCount": worksheet.max_row - 1,
+        "ignoredRowCount": ignored_row_count,
+        "fallbackTitleCount": fallback_title_count,
+    }
+    return items, source_info
 
 
-def build_database(title: str, items: list[dict]):
+def build_database(items: list[dict], source_info: dict):
     OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
     temporary_path = OUTPUT_PATH.with_suffix(".tmp.db")
     if temporary_path.exists():
@@ -155,7 +232,6 @@ def build_database(title: str, items: list[dict]):
             );
             """
         )
-
         connection.executemany(
             """
             INSERT INTO icd_items
@@ -166,18 +242,18 @@ def build_database(title: str, items: list[dict]):
             items,
         )
 
-        valid_count = sum(item["valid"] for item in items)
-        chapter_count = sum(item["kind"] == "chapter" for item in items)
-        group_count = sum(item["kind"] == "group" for item in items)
         metadata = {
-            "title": title,
+            "schemaVersion": 2,
+            "title": "ICD-11 MMS Simple Tabulation 中文版",
             "sourceFile": SOURCE_PATH.name,
             "sourceSha256": source_digest(SOURCE_PATH),
             "generatedAt": datetime.now().astimezone().isoformat(timespec="seconds"),
             "itemCount": len(items),
-            "validCount": valid_count,
-            "chapterCount": chapter_count,
-            "groupCount": group_count,
+            "leafCount": sum(item["valid"] for item in items),
+            "chapterCount": sum(item["kind"] == "chapter" for item in items),
+            "groupCount": sum(item["kind"] == "group" for item in items),
+            "codeCount": sum(item["kind"] == "code" for item in items),
+            **source_info,
         }
         connection.executemany(
             "INSERT INTO meta (key, value) VALUES (?, ?)",
@@ -203,12 +279,14 @@ def build_database(title: str, items: list[dict]):
 def main():
     if not SOURCE_PATH.exists():
         raise FileNotFoundError(f"找不到源数据：{SOURCE_PATH}")
-    title, items = read_items()
-    metadata = build_database(title, items)
+    items, source_info = read_items()
+    metadata = build_database(items, source_info)
     print(
         f"数据库已生成：{OUTPUT_PATH}\n"
-        f"共 {metadata['itemCount']:,} 条，{metadata['validCount']:,} 个有效码，"
-        f"{metadata['chapterCount']} 章，{metadata['groupCount']} 个目录节点。"
+        f"版本：{metadata['sourceVersion'] or '未标注'}\n"
+        f"共 {metadata['itemCount']:,} 条，包含 {metadata['chapterCount']} 章、"
+        f"{metadata['groupCount']:,} 个分组、{metadata['codeCount']:,} 个编码；"
+        f"其中 {metadata['fallbackTitleCount']:,} 条使用英文标题。"
     )
 
 
